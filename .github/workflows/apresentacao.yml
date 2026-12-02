@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   publicar:
-    if: github.event.head_commit.message == 'Publicar apresentacao pastoral publica: autorizacao pontual'
+    if: github.event.head_commit.message == 'Publicar apresentacao pastoral publica autorizacao pontual'
     runs-on: ubuntu-latest
     timeout-minutes: 6
     env:

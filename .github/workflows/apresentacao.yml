@@ -1,0 +1,81 @@
+name: Publicar subpagina de apresentacao pastoral com transporte seguro
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apresentacao.yml','web/apresentacao/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rede-pastoral-apresentacao
+  cancel-in-progress: false
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      HOST: ${{ secrets.HOST }}
+      USER_FTP: ${{ secrets.USER }}
+      PASS_FTP: ${{ secrets.PASS }}
+      KNOWN_HOSTS: ${{ secrets.LOCAWEB_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validar artefatos e publicar exclusivamente a nova subpagina
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          base='public_html/redepastoraldosurdo'
+          site='https://redepastoraldosurdo.compassrosesystems.com.br'
+          src="$GITHUB_WORKSPACE/web/apresentacao"
+          [[ -s "$src/index.html" && -s "$src/logo-regional.jpeg" ]]
+          grep -q 'Regional Centro-Oeste' "$src/index.html"
+          grep -q 'Manual de acesso' "$src/index.html"
+          grep -q 'script.google.com/macros/s/' "$src/index.html"
+          [[ -n "$HOST" && -n "$USER_FTP" && -n "$PASS_FTP" ]] || { echo '::error::Credenciais de publicacao nao configuradas'; exit 1; }
+          [[ "$HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || { echo '::error::Host invalido'; exit 1; }
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --max-time 20 "$site/" -o "$tmp/home-before"
+          code=$(curl --silent --show-error --max-time 20 -o "$tmp/current" -w '%{http_code}' "$site/apresentacao/")
+          if [[ "$code" == 200 ]] && cmp -s "$tmp/current" "$src/index.html"; then
+            curl --fail --silent --show-error --max-time 20 "$site/apresentacao/logo-regional.jpeg" -o "$tmp/logo"
+            cmp -s "$tmp/logo" "$src/logo-regional.jpeg"
+            echo 'Subpagina ja publicada e verificada'; exit 0
+          fi
+          [[ "$code" == 404 || "$code" == 410 ]] || { echo "::error::Destino ja existe ou resposta inesperada ($code); nenhuma substituicao"; exit 1; }
+          stage="apresentacao-tmp-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ -n "$KNOWN_HOSTS" ]]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+            printf '%s\n' "$KNOWN_HOSTS" > "$tmp/known_hosts"
+            export SSHPASS="$PASS_FTP"
+            sftp_cmd() {
+              sshpass -e sftp -q -P 22 -oBatchMode=no -oStrictHostKeyChecking=yes -oUserKnownHostsFile="$tmp/known_hosts" -oGlobalKnownHostsFile=/dev/null -oUpdateHostKeys=no -oConnectTimeout=12 -oNumberOfPasswordPrompts=1 -oPubkeyAuthentication=no -oPreferredAuthentications=password,keyboard-interactive -oUser="$USER_FTP" -b - "$HOST"
+            }
+            ssh-keygen -F "$HOST" -f "$tmp/known_hosts" >/dev/null || { echo '::error::Chave SSH confiavel nao encontrada'; exit 1; }
+            printf 'cd %s\nmkdir %s\ncd %s\nput %s/index.html index.html\nput %s/logo-regional.jpeg logo-regional.jpeg\n' "$base" "$stage" "$stage" "$src" "$src" | sftp_cmd
+          else
+            echo 'Sem chave SSH cadastrada: tentando exclusivamente FTPS com validacao de certificado.'
+            ftp() { curl --silent --show-error --fail --ssl-reqd --proto '=ftp' --connect-timeout 12 --max-time 35 --user "$USER_FTP:$PASS_FTP" "$@"; }
+            ftp --quote "MKD $base/$stage" "ftp://$HOST/" >/dev/null
+            ftp --upload-file "$src/index.html" "ftp://$HOST/$base/$stage/index.html"
+            ftp --upload-file "$src/logo-regional.jpeg" "ftp://$HOST/$base/$stage/logo-regional.jpeg"
+          fi
+          curl --fail --silent --show-error --max-time 20 "$site/$stage/index.html" -o "$tmp/index"
+          curl --fail --silent --show-error --max-time 20 "$site/$stage/logo-regional.jpeg" -o "$tmp/logo"
+          cmp "$src/index.html" "$tmp/index"
+          cmp "$src/logo-regional.jpeg" "$tmp/logo"
+          code=$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' "$site/apresentacao/")
+          [[ "$code" == 404 || "$code" == 410 ]] || { echo "::error::Destino mudou durante implantacao; nao substituir"; exit 1; }
+          if [[ -n "$KNOWN_HOSTS" ]]; then
+            printf 'cd %s\nrename %s apresentacao\n' "$base" "$stage" | sftp_cmd
+          else
+            ftp --quote "RNFR $base/$stage" --quote "RNTO $base/apresentacao" "ftp://$HOST/" >/dev/null
+          fi
+          curl --fail --silent --show-error --max-time 20 "$site/apresentacao/" -o "$tmp/final"
+          curl --fail --silent --show-error --max-time 20 "$site/apresentacao/logo-regional.jpeg" -o "$tmp/final-logo"
+          cmp "$src/index.html" "$tmp/final"
+          cmp "$src/logo-regional.jpeg" "$tmp/final-logo"
+          curl --fail --silent --show-error --max-time 20 "$site/" -o "$tmp/home-after"
+          if cmp -s "$tmp/home-before" "$tmp/home-after"; then echo 'Home preservada'; else echo 'Home mudou externamente durante a verificacao; este workflow nao grava a home'; fi
+          echo 'Publicacao HTTPS confirmada: /apresentacao/'
